@@ -1,0 +1,11 @@
+{
+  "network": "testnet",
+  "contractId": "CDXVD3AA43SE2D52ZBJSH3RDKAPOYG6OCDAZGSQD6M5TCBQIG3HTLY6J",
+  "rpcUrl": "https://soroban-testnet.stellar.org",
+  "scannedFromLedger": 6065152,
+  "scannedToLedger": 6186111,
+  "scannedAt": "2026-12-11",
+  "retentionLedgers": 120960,
+  "events": [],
+  "note": "Full retention-window scan (cursor walk from oldestLedger) performed on 2026-12-11 returned 0 events for this contract, so no real events could be recorded yet. Re-run the live test with TESTNET_INTEGRATION=1; once the contract emits events, record raw {id, contractId, ledger, ledgerClosedAt, topic, value} entries here and the offline test will decode them."
+}
