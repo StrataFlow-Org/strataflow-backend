@@ -4,12 +4,16 @@ import { config } from '../config.js';
 import { SorobanEventDecoder, DecodedEvent } from './event-decoder.js';
 import { agreementRepo } from '../repositories/agreement-repo.js';
 import { webhookDispatcher } from './webhook-dispatcher.js';
+import { CursorManager } from './cursor-manager.js';
+
+const EVENTS_CURSOR_TOPIC = 'soroban-contract-events';
 
 export class SorobanIndexerService {
   private server: rpc.Server;
   private isRunning: boolean = false;
   private timer: NodeJS.Timeout | null = null;
   private lastLedger: number = 0;
+  private cursorManager = new CursorManager();
   private processedEventIds: Set<string> = new Set();
   private memoryEvents: DecodedEvent[] = [];
   private consecutiveErrors: number = 0;
@@ -56,6 +60,16 @@ export class SorobanIndexerService {
     return this.lastLedger;
   }
 
+  public getSavedCursor(): string {
+    return this.cursorManager.getCursor(EVENTS_CURSOR_TOPIC, '');
+  }
+
+  public restoreCursor(cursor: string): void {
+    if (cursor) {
+      this.cursorManager.saveCursor(EVENTS_CURSOR_TOPIC, cursor);
+    }
+  }
+
   public calculateBackoff(attempt: number): number {
     const base = 1000;
     const max = 30000;
@@ -70,18 +84,21 @@ export class SorobanIndexerService {
     }
 
     try {
-      const startLedger =
-        this.lastLedger > 0 ? this.lastLedger : (await this.server.getLatestLedger()).sequence;
-      const response = await this.server.getEvents({
-        startLedger,
-        filters: [
-          {
-            type: 'contract',
-            contractIds: [config.STRATAFLOW_CONTRACT_ID],
-          },
-        ],
-        limit: 50,
-      });
+      const savedCursor = this.cursorManager.getCursor(EVENTS_CURSOR_TOPIC, '');
+      const filters = [{ type: 'contract' as const, contractIds: [config.STRATAFLOW_CONTRACT_ID] }];
+      const response = savedCursor
+        ? await this.server.getEvents({ cursor: savedCursor, filters, limit: 50 })
+        : await this.server.getEvents({
+            startLedger:
+              this.lastLedger > 0
+                ? this.lastLedger
+                : (await this.server.getLatestLedger()).sequence,
+            filters,
+            limit: 50,
+          });
+      if (typeof response.cursor === 'string' && response.cursor) {
+        this.cursorManager.saveCursor(EVENTS_CURSOR_TOPIC, response.cursor);
+      }
 
       const newEvents: DecodedEvent[] = [];
 
@@ -117,7 +134,22 @@ export class SorobanIndexerService {
 
       this.consecutiveErrors = 0;
       return newEvents;
-    } catch {
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/oldest|startLedger|cursor|out of range|not found/i.test(message)) {
+        try {
+          const health = await this.server.getHealth();
+          this.cursorManager.resetCursor(EVENTS_CURSOR_TOPIC);
+          if (health.oldestLedger > this.lastLedger) {
+            console.warn(
+              `[SorobanIndexer] Retention gap: resuming from oldest retained ledger ${health.oldestLedger} (was ${this.lastLedger})`,
+            );
+            this.lastLedger = health.oldestLedger;
+          }
+        } catch {
+          // Keep the previous cursor/ledger when the health probe itself fails.
+        }
+      }
       this.consecutiveErrors++;
       return [];
     }
