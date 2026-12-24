@@ -4,44 +4,99 @@ import { config } from '../config.js';
 import { SorobanEventDecoder, DecodedEvent } from './event-decoder.js';
 import { agreementRepo } from '../repositories/agreement-repo.js';
 import { webhookDispatcher } from './webhook-dispatcher.js';
+import { CursorManager } from './cursor-manager.js';
+
+export const DEFAULT_INDEXER_CURSOR_TOPIC = 'soroban:contract-events';
+
+export interface RetentionGapRecord {
+  requestedLedger: number;
+  oldestRetainedLedger: number;
+  missedLedgers: number;
+  detectedAt: string;
+}
+
+export interface SorobanIndexerOptions {
+  server?: Pick<rpc.Server, 'getEvents' | 'getLatestLedger'> & {
+    getHealth?: () => Promise<{ oldestLedger?: number; latestLedger?: number }>;
+  };
+  cursorManager?: CursorManager;
+  cursorTopic?: string;
+  contractId?: string;
+  pageLimit?: number;
+  maxPagesPerPoll?: number;
+  autoSchedule?: boolean;
+  logger?: Pick<Console, 'log' | 'warn' | 'error'>;
+}
 
 export class SorobanIndexerService {
-  private server: rpc.Server;
+  private server: Pick<rpc.Server, 'getEvents' | 'getLatestLedger'> & {
+    getHealth?: () => Promise<{ oldestLedger?: number; latestLedger?: number }>;
+  };
+  private cursorManager: CursorManager;
+  private cursorTopic: string;
+  private contractIdOverride?: string;
+  private pageLimit: number;
+  private maxPagesPerPoll: number;
+  private autoSchedule: boolean;
+  private logger: Pick<Console, 'log' | 'warn' | 'error'>;
   private isRunning: boolean = false;
   private timer: NodeJS.Timeout | null = null;
   private lastLedger: number = 0;
   private processedEventIds: Set<string> = new Set();
   private memoryEvents: DecodedEvent[] = [];
+  private retentionGaps: RetentionGapRecord[] = [];
   private consecutiveErrors: number = 0;
 
-  constructor() {
-    this.server = new rpc.Server(config.SOROBAN_RPC_URL);
+  constructor(options: SorobanIndexerOptions = {}) {
+    this.server = options.server ?? new rpc.Server(config.SOROBAN_RPC_URL);
+    this.cursorManager =
+      options.cursorManager ?? new CursorManager({ filePath: process.env.CURSOR_STATE_FILE });
+    this.cursorTopic = options.cursorTopic ?? DEFAULT_INDEXER_CURSOR_TOPIC;
+    this.contractIdOverride = options.contractId;
+    this.pageLimit = options.pageLimit ?? 50;
+    this.maxPagesPerPoll = options.maxPagesPerPoll ?? 10;
+    this.autoSchedule = options.autoSchedule ?? true;
+    this.logger = options.logger ?? console;
   }
 
   public async start(initialLedger?: number) {
     if (this.isRunning) return;
     this.isRunning = true;
 
-    if (initialLedger) {
+    if (initialLedger !== undefined) {
       this.lastLedger = initialLedger;
+      this.cursorManager.resetCursor(this.cursorTopic);
+      this.cursorManager.saveLedger(this.cursorTopic, initialLedger);
     } else {
-      try {
-        const highestIndexed = await agreementRepo.getHighestIndexedLedger();
-        if (highestIndexed && highestIndexed > 0) {
-          this.lastLedger = highestIndexed + 1;
-        } else {
-          const latest = await this.server.getLatestLedger();
-          this.lastLedger = latest.sequence;
+      const persistedCursor = this.cursorManager.peekCursor(this.cursorTopic);
+      const persistedLedger = this.cursorManager.getLastLedger(this.cursorTopic);
+      if (persistedCursor) {
+        this.lastLedger = persistedLedger && persistedLedger > 0
+          ? persistedLedger
+          : await agreementRepo.getHighestIndexedLedger();
+      } else if (persistedLedger && persistedLedger > 0) {
+        this.lastLedger = persistedLedger;
+      } else {
+        try {
+          const highestIndexed = await agreementRepo.getHighestIndexedLedger();
+          if (highestIndexed && highestIndexed > 0) {
+            this.lastLedger = highestIndexed + 1;
+          } else {
+            const latest = await this.server.getLatestLedger();
+            this.lastLedger = latest.sequence;
+          }
+        } catch {
+          this.lastLedger = 1;
         }
-      } catch {
-        this.lastLedger = 1;
       }
     }
 
-    console.log(
+    this.logger.log(
       `[SorobanIndexer] Listening to events at ${config.SOROBAN_RPC_URL} starting from ledger ${this.lastLedger}`
     );
-    this.scheduleNextPoll(1000);
+    if (this.autoSchedule) {
+      this.scheduleNextPoll(1000);
+    }
   }
 
   public stop() {
@@ -56,6 +111,14 @@ export class SorobanIndexerService {
     return this.lastLedger;
   }
 
+  public getCurrentCursor(): string | undefined {
+    return this.cursorManager.peekCursor(this.cursorTopic);
+  }
+
+  public getRetentionGaps(): RetentionGapRecord[] {
+    return [...this.retentionGaps];
+  }
+
   public calculateBackoff(attempt: number): number {
     const base = 1000;
     const max = 30000;
@@ -65,53 +128,55 @@ export class SorobanIndexerService {
   }
 
   public async pollEvents(): Promise<DecodedEvent[]> {
-    if (!config.STRATAFLOW_CONTRACT_ID || config.STRATAFLOW_CONTRACT_ID.startsWith('CAAAAA')) {
+    const contractId = this.contractIdOverride ?? config.STRATAFLOW_CONTRACT_ID;
+    if (!contractId || contractId.startsWith('CAAAAA')) {
       return [];
     }
 
     try {
-      const startLedger =
-        this.lastLedger > 0 ? this.lastLedger : (await this.server.getLatestLedger()).sequence;
-      const response = await this.server.getEvents({
-        startLedger,
-        filters: [
-          {
-            type: 'contract',
-            contractIds: [config.STRATAFLOW_CONTRACT_ID],
-          },
-        ],
-        limit: 50,
-      });
-
+      const filters: rpc.Api.EventFilter[] = [{ type: 'contract', contractIds: [contractId] }];
       const newEvents: DecodedEvent[] = [];
 
-      if (response && response.events) {
-        for (const raw of response.events) {
-          if (this.processedEventIds.has(raw.id)) continue;
+      for (let page = 0; page < this.maxPagesPerPoll; page++) {
+        const beforeCursor = this.cursorManager.peekCursor(this.cursorTopic);
+        const response = await this.fetchEventsPage(filters, beforeCursor);
+        const events = response?.events ?? [];
+
+        for (const raw of events) {
+          if (raw.ledger > this.lastLedger) {
+            this.lastLedger = raw.ledger;
+          }
+          const alreadyProcessed =
+            this.processedEventIds.has(raw.id) || (await agreementRepo.hasIndexedEvent(raw.id));
+          this.rememberProcessedId(raw.id);
+          this.cursorManager.saveCursor(this.cursorTopic, raw.id, this.lastLedger);
+          if (alreadyProcessed) continue;
 
           const decoded = SorobanEventDecoder.decodeRpcEvent({
             id: raw.id,
-            contractId: raw.contractId ? raw.contractId.toString() : config.STRATAFLOW_CONTRACT_ID,
+            contractId: raw.contractId ? raw.contractId.toString() : contractId,
             ledger: raw.ledger,
             ledgerClosedAt: raw.ledgerClosedAt,
             topic: raw.topic.map((t) => t.toXDR('base64')),
             value: raw.value.toXDR('base64'),
           });
 
-          this.processedEventIds.add(raw.id);
-          if (this.processedEventIds.size > 10000) {
-            const ids = Array.from(this.processedEventIds);
-            for (let i = 0; i < 3000; i++) {
-              this.processedEventIds.delete(ids[i]);
-            }
-          }
           this.recordEvent(decoded);
           await this.processDecodedEvent(decoded);
           newEvents.push(decoded);
+        }
 
-          if (raw.ledger > this.lastLedger) {
-            this.lastLedger = raw.ledger;
-          }
+        const pageCursor =
+          typeof response?.cursor === 'string' && response.cursor.length > 0
+            ? response.cursor
+            : events.length > 0
+            ? events[events.length - 1].id
+            : undefined;
+        if (pageCursor) {
+          this.cursorManager.saveCursor(this.cursorTopic, pageCursor, this.lastLedger);
+        }
+        if (events.length < this.pageLimit || !pageCursor || pageCursor === beforeCursor) {
+          break;
         }
       }
 
@@ -377,6 +442,113 @@ export class SorobanIndexerService {
 
     return result.slice(0, limit);
   }
+
+  private rememberProcessedId(id: string): void {
+    this.processedEventIds.add(id);
+    if (this.processedEventIds.size > 10000) {
+      const ids = Array.from(this.processedEventIds);
+      for (let i = 0; i < 3000; i++) {
+        this.processedEventIds.delete(ids[i]);
+      }
+    }
+  }
+
+  private async fetchEventsPage(
+    filters: rpc.Api.EventFilter[],
+    cursor?: string
+  ): Promise<rpc.Api.GetEventsResponse> {
+    if (cursor) {
+      try {
+        return await this.server.getEvents({ cursor, filters, limit: this.pageLimit });
+      } catch (err) {
+        if (!this.isRetentionWindowError(err)) throw err;
+        const fromLedger = this.lastLedger || 1;
+        this.cursorManager.resetCursor(this.cursorTopic);
+        const oldest = await this.resolveOldestRetainedLedger(err, filters);
+        this.lastLedger = oldest;
+        this.cursorManager.saveLedger(this.cursorTopic, oldest);
+        this.recordRetentionGap(fromLedger, oldest);
+        return this.server.getEvents({ startLedger: oldest, filters, limit: this.pageLimit });
+      }
+    }
+
+    const startLedger =
+      this.lastLedger > 0 ? this.lastLedger : (await this.server.getLatestLedger()).sequence;
+    try {
+      const response = await this.server.getEvents({
+        startLedger,
+        filters,
+        limit: this.pageLimit,
+      });
+      if (typeof response?.oldestLedger === 'number' && startLedger < response.oldestLedger) {
+        this.lastLedger = response.oldestLedger;
+        this.cursorManager.saveLedger(this.cursorTopic, response.oldestLedger);
+        this.recordRetentionGap(startLedger, response.oldestLedger);
+      }
+      return response;
+    } catch (err) {
+      if (!this.isRetentionWindowError(err)) throw err;
+      const oldest = await this.resolveOldestRetainedLedger(err, filters);
+      this.lastLedger = oldest;
+      this.cursorManager.saveLedger(this.cursorTopic, oldest);
+      this.recordRetentionGap(startLedger, oldest);
+      return this.server.getEvents({ startLedger: oldest, filters, limit: this.pageLimit });
+    }
+  }
+
+  private isRetentionWindowError(err: unknown): boolean {
+    if (!err) return false;
+    const anyErr = err as { oldestLedger?: number; data?: { oldestLedger?: number }; message?: string };
+    if (typeof anyErr.oldestLedger === 'number' || typeof anyErr.data?.oldestLedger === 'number') {
+      return true;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return /retention|oldest|ledger range|out of range|before oldest|startLedger.*range|cursor.*(?:expired|range)/i.test(
+      msg
+    );
+  }
+
+  private async resolveOldestRetainedLedger(
+    err: unknown,
+    filters: rpc.Api.EventFilter[]
+  ): Promise<number> {
+    const anyErr = err as { oldestLedger?: number; data?: { oldestLedger?: number }; message?: string };
+    if (typeof anyErr.oldestLedger === 'number' && anyErr.oldestLedger > 0) return anyErr.oldestLedger;
+    if (typeof anyErr.data?.oldestLedger === 'number' && anyErr.data.oldestLedger > 0) {
+      return anyErr.data.oldestLedger;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    const rangeMatch =
+      /ledger range[:\s]+\[?(\d+)\s*(?:[-–,]|to)\s*(\d+)/i.exec(msg) ??
+      /oldest(?:\s+retained)?\s+ledger[:\s=]+(\d+)/i.exec(msg);
+    if (rangeMatch) return Number(rangeMatch[1]);
+
+    if (typeof this.server.getHealth === 'function') {
+      const health = await this.server.getHealth();
+      if (typeof health?.oldestLedger === 'number' && health.oldestLedger > 0) {
+        return health.oldestLedger;
+      }
+    }
+    const latest = await this.server.getLatestLedger();
+    const probe = await this.server.getEvents({ startLedger: latest.sequence, filters, limit: 1 });
+    return typeof probe?.oldestLedger === 'number' && probe.oldestLedger > 0
+      ? probe.oldestLedger
+      : latest.sequence;
+  }
+
+  private recordRetentionGap(requestedLedger: number, oldestRetainedLedger: number): void {
+    const missedLedgers = Math.max(0, oldestRetainedLedger - requestedLedger);
+    this.retentionGaps.push({
+      requestedLedger,
+      oldestRetainedLedger,
+      missedLedgers,
+      detectedAt: new Date().toISOString(),
+    });
+    this.logger.warn(
+      `[SorobanIndexer] Ledger retention gap detected: startLedger ${requestedLedger} is outside RPC retention window (oldest retained ledger: ${oldestRetainedLedger}, missed ${missedLedgers} ledgers). Resuming from ledger ${oldestRetainedLedger}.`
+    );
+  }
 }
 
+export { SorobanIndexerService as SorobanEventIndexer };
 export const indexerService = new SorobanIndexerService();

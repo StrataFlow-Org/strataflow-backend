@@ -484,6 +484,26 @@ export class AgreementRepository {
     return 0;
   }
 
+  public async hasIndexedEvent(txHash: string): Promise<boolean> {
+    const isDb = await this.isDatabaseAvailable();
+    if (isDb) {
+      try {
+        const found = await prisma.indexedEvent.findFirst({
+          where: { txHash },
+          select: { id: true },
+        });
+        return Boolean(found);
+      } catch {
+        return false;
+      }
+    }
+    return this.inMemoryEvents.some((e) => e.txHash === txHash);
+  }
+
+  public getInMemoryEventLogs() {
+    return [...this.inMemoryEvents];
+  }
+
   public saveMetadata(
     cid: string,
     data: { title: string; description: string; milestoneDescriptions: string[] }
