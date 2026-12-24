@@ -30,4 +30,5 @@ const audit: FastifyPluginAsync = async (fastify: FastifyInstance) => {
 
 export const auditHookPlugin = fp(audit, {
   name: 'strataflow-audit-hook',
+  fastify: '5.x',
 });

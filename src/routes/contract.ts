@@ -123,12 +123,25 @@ export async function contractRoutes(fastify: FastifyInstance) {
   });
 
   // Storage TTL health check for an agreement
-  fastify.get(
+  fastify.get<{ Params: { agreementId: string }; Querystring: { currentLedger?: string; liveUntilLedger?: string } }>(
     '/api/contract/ttl/:agreementId',
-    async (
-      req: FastifyRequest<{ Params: { agreementId: string }; Querystring: { currentLedger?: string; liveUntilLedger?: string } }>,
-      reply: FastifyReply
-    ) => {
+    {
+      schema: {
+        params: {
+          type: 'object',
+          required: ['agreementId'],
+          properties: { agreementId: { type: 'string', pattern: '^[0-9]+$' } },
+        },
+        querystring: {
+          type: 'object',
+          properties: {
+            currentLedger: { type: 'string', pattern: '^[0-9]+$' },
+            liveUntilLedger: { type: 'string', pattern: '^[0-9]+$' },
+          },
+        },
+      },
+    },
+    async (req, reply) => {
       const { agreementId } = req.params;
       const currentLedger = Number(req.query.currentLedger || '540000');
       const liveUntilLedger = Number(req.query.liveUntilLedger || '640000');
