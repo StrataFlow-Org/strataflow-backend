@@ -70,4 +70,5 @@ const plugin: FastifyPluginAsync<SecurityPluginOptions> = async (fastify: Fastif
 
 export const securityPlugin = fp(plugin, {
   name: 'strataflow-security',
+  fastify: '5.x',
 });

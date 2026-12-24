@@ -77,4 +77,5 @@ const handler: FastifyPluginAsync = async (fastify: FastifyInstance) => {
 
 export const errorHandlerPlugin = fp(handler, {
   name: 'strataflow-error-handler',
+  fastify: '5.x',
 });
